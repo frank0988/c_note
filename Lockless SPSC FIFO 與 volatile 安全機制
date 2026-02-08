@@ -1,0 +1,71 @@
+嵌入式開發筆記：Lockless SPSC FIFO 與 volatile 安全機制
+1. 核心結構定義
+在 Single-Producer Single-Consumer (SPSC) 模型中，指標的宣告必須使用 volatile。
+
+C
+#define UART_FIFO_SIZE 128
+
+typedef struct {
+    char buffer[UART_FIFO_SIZE];
+    volatile uint32_t head; // 由 Consumer 修改
+    volatile uint32_t tail; // 由 Producer 修改
+} uart_fifo_t;
+2. volatile 的三大作用
+volatile 關鍵字的核心在於告知編譯器：「不要對此變數進行任何優化假設，每次存取都必須回到記憶體」。
+
+A. 防止暫存器快取 (Register Caching)
+現象：編譯器為了加速，會將變數值載入 CPU 暫存器。若變數在迴圈中沒有被修改，編譯器會永遠使用暫存器內的舊值。
+
+後果：當 ISR 修改了記憶體中的指標時，Main Loop 偵測不到變化，導致死鎖（Deadlock）。
+
+解決：volatile 強制 CPU 每次都執行 LDR 指令從 RAM 讀取。
+
+B. 防止無效寫入消除 (Dead Store Elimination)
+現象：若對同一變數連續寫入多次，編譯器可能認為前幾次無意義而刪除。
+
+後果：在操作 UART 數據暫存器（Data Register）時，連續發送字符可能只有最後一個生效。
+
+解決：確保每一次賦值都產生寫入動作。
+
+C. 防止指令重排 (Instruction Reordering)
+現象：編譯器為提高 Pipeline 效率，可能調換程式碼順序。
+
+後果：若指標更新發生在資料寫入 buffer 之前，Consumer 會讀取到錯誤資料。
+
+解決：volatile 建立編譯層級屏障（Compiler Barrier），限制順序調整。
+
+3. 併發安全性 (Concurrency) 分析
+為什麼 SPSC 不需要 Lock？
+權限分離：
+
+tail 只有 Producer 可以寫入，Consumer 唯讀。
+
+head 只有 Consumer 可以寫入，Producer 唯讀。
+
+原子性 (Atomicity)：
+
+在 32-bit 系統上，對齊的 uint32_t 讀寫是單一週期指令。只要兩端不同時「修改」同一個變數，就不會發生 Race Condition。
+
+潛在風險點
+非原子型別 (Non-atomic Access)：
+
+在 8-bit MCU 存取 uint32_t 會拆成四次指令。若讀取中途被 ISR 中斷並修改，會讀到錯誤的組合值。
+
+解法：在 8-bit 系統應使用 uint8_t 作為指標，或在讀取時暫時關閉中斷。
+
+硬體重排 (Hardware Reordering)：
+
+在帶有 Cache 的高階 CPU (如 ARM Cortex-A)，需額外使用 __DMB() 等 Data Memory Barrier。
+
+4. 實作建議與優化
+2 的冪次方：將 UART_FIFO_SIZE 設為 128 或 256。
+
+優點：可用 (tail + 1) & (UART_FIFO_SIZE - 1) 取代 % 取模運算，效率極高。
+
+避免維護 Count 變數：
+
+count 變數會被兩端同時修改（Producer ++, Consumer --），這不是原子操作。
+
+建議：直接計算 head 與 tail 的差值來判斷剩餘空間。
+
+筆記結語： 在嵌入式系統中，volatile 是保證通訊正確的「最低限度」要求。它處理的是編譯器行為，而 Lockless 設計則是處理邏輯併發行為，兩者相輔相成。
